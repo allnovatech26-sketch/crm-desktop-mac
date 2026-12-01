@@ -49,8 +49,12 @@ for _ in $(seq 1 30); do
   grep -q 'pantalla de conexión' "$DATOS/logs/desktop.log" 2>/dev/null && break
   sleep 1
 done
+# Que termine de cargar la pantalla antes de cerrarla: si se cierra a mitad,
+# Electron registra ERR_FAILED (-2) y la prueba falla sin que la app tenga nada.
+sleep 5
 kill "$PID" 2>/dev/null || true
-if grep -q 'Mac sin PC principal: pantalla de conexión' "$DATOS/logs/desktop.log" 2>/dev/null && ! grep -q 'ERROR' "$DATOS/logs/desktop.log"; then
+sleep 1
+if grep -q 'Mac sin PC principal: pantalla de conexión' "$DATOS/logs/desktop.log" 2>/dev/null && ! sed '/apagado ordenado/,$d' "$DATOS/logs/desktop.log" | grep -q 'ERROR'; then
   echo "   Arranque OK."
 else
   echo "   La app no arrancó bien. Registro:"; cat "$DATOS/logs/desktop.log" 2>/dev/null || true; exit 1
