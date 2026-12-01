@@ -10,6 +10,11 @@
  * - Clave = scrypt(código de recuperación, sal). Con el código se restaura en
  *   cualquier PC; sin él, nadie puede abrir el archivo.
  * - Registros: tipo (1: archivo) | nombre (u16 + utf8) | tamaño (u64) | datos.
+ * - Contenido: `db.dump`, `archivos/...` y, desde 2026-11, `claves.json` (las
+ *   claves con que el backend cifra los tokens guardados en la base; ver
+ *   backup-manager.js). Es un registro más: una app anterior lo extrae y lo
+ *   ignora, por eso el byte de versión sigue en 1 (subirlo haría que las apps
+ *   anteriores rechacen el archivo). La cabecera lo anuncia con `claves_datos`.
  *
  * Node puro (sin Electron): se prueba con node --test.
  */
@@ -51,15 +56,17 @@ function listarArchivos(raiz, base = raiz) {
 
 /** Genera los registros (dump de la BD + archivos de la app) como stream. */
 async function* registros(entradas) {
-  for (const { nombre, abs } of entradas) {
+  for (const { nombre, abs, datos } of entradas) {
     const n = Buffer.from(nombre, 'utf8');
-    const tam = fs.statSync(abs).size;
+    // `datos` (Buffer): contenido en memoria, sin pasar por un archivo en claro.
+    const tam = datos ? datos.length : fs.statSync(abs).size;
     const cab = Buffer.alloc(1 + 2 + n.length + 8);
     cab.writeUInt8(1, 0);
     cab.writeUInt16BE(n.length, 1);
     n.copy(cab, 3);
     cab.writeBigUInt64BE(BigInt(tam), 3 + n.length);
     yield cab;
+    if (datos) { if (datos.length) yield datos; continue; }
     for await (const chunk of fs.createReadStream(abs)) yield chunk;
   }
 }
@@ -71,7 +78,7 @@ async function* registros(entradas) {
  * @param {Buffer} o.clave     32 bytes (derivarClave)
  * @param {Buffer} o.sal       16 bytes usados para derivar la clave
  * @param {object} o.cabecera  metadatos en claro (sin secretos)
- * @param {{nombre:string, abs:string}[]} o.entradas
+ * @param {{nombre:string, abs?:string, datos?:Buffer}[]} o.entradas
  */
 async function escribir({ destino, clave, sal, cabecera, entradas }) {
   const iv = crypto.randomBytes(12);
@@ -112,8 +119,12 @@ function leerCabecera(archivo) {
   }
 }
 
-/** Parser de registros (stream) que escribe cada archivo en carpetaDestino. */
-function extractor(carpetaDestino, alArchivo) {
+/**
+ * Parser de registros (stream) que escribe cada archivo en carpetaDestino.
+ * Los nombres de `memoria` (Map nombre → Buffer) no tocan el disco: quedan en
+ * el Map (para lo sensible, como las claves).
+ */
+function extractor(carpetaDestino, alArchivo, memoria = null) {
   let buf = Buffer.alloc(0);
   let actual = null; // { nombre, restante, ws }
   const pendientes = [];
@@ -132,9 +143,15 @@ function extractor(carpetaDestino, alArchivo) {
             // Sin rutas absolutas ni "..": todo queda dentro de carpetaDestino.
             const destino = path.resolve(carpetaDestino, nombre);
             if (!destino.startsWith(path.resolve(carpetaDestino) + path.sep)) throw new Error(`Ruta inválida en el respaldo: ${nombre}`);
-            fs.mkdirSync(path.dirname(destino), { recursive: true });
-            const ws = fs.createWriteStream(destino);
-            pendientes.push(new Promise((r, j) => { ws.on('finish', r); ws.on('error', j); }));
+            let ws;
+            if (memoria && memoria.has(nombre)) {
+              const partes = [];
+              ws = { write: (b) => partes.push(Buffer.from(b)), end: () => memoria.set(nombre, Buffer.concat(partes)), destroy: () => {} };
+            } else {
+              fs.mkdirSync(path.dirname(destino), { recursive: true });
+              ws = fs.createWriteStream(destino);
+              pendientes.push(new Promise((r, j) => { ws.on('finish', r); ws.on('error', j); }));
+            }
             actual = { nombre, restante: tam, ws };
             if (alArchivo) alArchivo(nombre, tam);
           }
@@ -162,9 +179,10 @@ function extractor(carpetaDestino, alArchivo) {
 /**
  * Descifra y extrae un .allnova en carpetaDestino. Falla (sin dejar nada a
  * medias fuera de carpetaDestino) si el código es incorrecto o el archivo fue
- * alterado.
+ * alterado. Los registros nombrados en `enMemoria` no se escriben: vuelven en
+ * `memoria` ({ nombre: Buffer }, solo los que el respaldo trae).
  */
-async function extraer({ archivo, codigo, clave, carpetaDestino }) {
+async function extraer({ archivo, codigo, clave, carpetaDestino, enMemoria = [] }) {
   const { pre, cabJson, cabecera, sal, iv, inicioCuerpo } = leerCabecera(archivo);
   const k = clave || derivarClave(codigo, sal);
   const total = fs.statSync(archivo).size;
@@ -197,12 +215,15 @@ async function extraer({ archivo, codigo, clave, carpetaDestino }) {
   // 2ª pasada: extraer (ya autenticado).
   fs.mkdirSync(carpetaDestino, { recursive: true });
   const archivos = [];
+  const mem = new Map(enMemoria.map((n) => [n, null]));
   try {
-    await pipeline(cuerpo(), descifrador(), zlib.createGunzip(), extractor(carpetaDestino, (n) => archivos.push(n)));
+    await pipeline(cuerpo(), descifrador(), zlib.createGunzip(), extractor(carpetaDestino, (n) => archivos.push(n), mem));
   } catch (e) {
     throw invalido(e);
   }
-  return { cabecera, archivos };
+  const memoria = {};
+  for (const [n, b] of mem) if (b) memoria[n] = b;
+  return { cabecera, archivos, memoria };
 }
 
 /** Verifica integridad y código sin extraer (para "verificar respaldo"). */

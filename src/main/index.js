@@ -18,7 +18,7 @@ const { cargarOCrear, guardar: guardarSecretos } = require('./secrets');
 const { PgManager, elegirPuerto } = require('./pg-manager');
 const { BackendHost } = require('./backend-host');
 const { BackupManager } = require('./backup-manager');
-const { LicenseAgent } = require('./license-agent');
+const { LicenseAgent, PAGINA_LICENCIAS } = require('./license-agent');
 const { iniciarActualizaciones, avisarVersionMac } = require('./updater');
 const equipo = require('./equipo');
 
@@ -27,12 +27,16 @@ const LICENCIAS_API = process.env.ALLNOVA_LICENCIAS_API || 'https://licencias.al
 // Puente de WhatsApp (Cloudflare): recibe de Meta y entrega a esta PC, cifrado.
 const PUENTE_WHATSAPP = process.env.ALLNOVA_PUENTE_WHATSAPP || 'https://conecta.all-novatech.com';
 const { PuenteWhatsApp } = require('./whatsapp-puente');
+const { FormulariosPuente } = require('./formularios-puente');
+const { SitiosPuente } = require('./sitios-puente');
 const { ConexionMeta } = require('./meta-conexion');
 // Acceso desde fuera de la oficina y desde el celular (túnel de salida por Cloudflare).
 const PUENTE_REMOTO = process.env.ALLNOVA_PUENTE_REMOTO || 'https://remoto.all-novatech.com';
 const { AccesoRemoto } = require('./acceso-remoto');
 let accesoRemoto = null;
 let whatsapp = null;
+let formulariosPuente = null;
+let sitiosPuente = null;
 let conexionMeta = null;
 
 const HORAS_ENTRE_DIARIOS = 20;
@@ -50,6 +54,7 @@ let licencias = null;
 /** Edición + estado de licencia para el backend. En desarrollo, ALLNOVA_EDICION fuerza la edición. */
 function licBackend() {
   const p = licencias.paraBackend();
+  licencias.marcarEntregada();
   if (!app.isPackaged && process.env.ALLNOVA_EDICION) p.edicion = process.env.ALLNOVA_EDICION;
   return p;
 }
@@ -84,6 +89,17 @@ if (!app.requestSingleInstanceLock()) {
   });
   // El preload pregunta el modo de forma síncrona (decide qué API expone).
   ipcMain.on('app:modo', (e) => { e.returnValue = modoApp; });
+  // Tocar el aviso de Windows de un mensaje nuevo trae la ventana al frente
+  // (window.focus() desde la página no la saca de minimizada).
+  ipcMain.on('app:enfocar', (e) => {
+    if (cerrando || !ventana || ventana.isDestroyed() || !esDelCrm(e.senderFrame?.url || '')) return;
+    if (ventana.isMinimized()) ventana.restore();
+    ventana.show();
+    ventana.focus();
+  });
+  // Windows solo muestra los avisos de escritorio si el proceso usa el mismo
+  // AppUserModelID que el acceso directo que crea el instalador (= appId).
+  if (process.platform === 'win32' && app.isPackaged) app.setAppUserModelId('pe.allnovatech.crm.desktop');
   app.whenReady().then(arrancar);
 }
 
@@ -171,9 +187,28 @@ function crearBackupManager(config) {
     carpeta: carpetaRespaldos(config),
     migraciones: path.join(paths.backend, 'prisma', 'migrations'),
     cripto: { clave: Buffer.from(secretos.respaldoClave, 'hex'), sal: Buffer.from(secretos.respaldoSal, 'hex') },
+    // Claves con que el backend cifra lo guardado (tokens, 2 pasos…): viajan
+    // en cada respaldo y, al restaurar uno de otra PC, esta PC adopta las del
+    // respaldo para poder leer esos datos (ver backup-manager.js).
+    claves: {
+      leer: () => secretos,
+      adoptar: (nuevas) => {
+        // Las de antes quedan guardadas (DPAPI) por si hay que abrir a mano la base *_prev.
+        const antes = Object.fromEntries(Object.keys(nuevas).map((k) => [k, secretos[k]]));
+        const s = { ...secretos, ...nuevas, clavesAnteriores: [...(secretos.clavesAnteriores || []).slice(-4), { ...antes, hasta: new Date().toISOString() }] };
+        guardarSecretos(paths.secretos, s); // primero en disco; si falla, la memoria queda como estaba
+        Object.assign(secretos, s);
+      }
+    },
     appVersion: app.getVersion(),
     log
   });
+}
+
+/** Copia adicional (USB/Drive): si falló, queda a la vista en Respaldos hasta la próxima copia buena. */
+function anotarCopia(r) {
+  if (r?.copia) guardarConfig({ ...leerConfig(), errorCopia: r.copia.ok ? null : { fecha: new Date().toISOString(), carpeta: r.copia.carpeta, mensaje: r.copia.error } });
+  return r;
 }
 
 async function hayDatos() {
@@ -191,7 +226,7 @@ async function migrarConRespaldo(config) {
   let respaldoPrevio = null;
   if (config.version && config.version !== app.getVersion() && await hayDatos()) {
     log(`[actualizar] ${config.version} → ${app.getVersion()}: respaldo previo`);
-    respaldoPrevio = (await respaldos.crear({ motivo: 'antes-de-actualizar', copiaA: config.carpetaCopia })).archivo;
+    respaldoPrevio = anotarCopia(await respaldos.crear({ motivo: 'antes-de-actualizar', copiaA: config.carpetaCopia })).archivo;
   }
   try {
     await backend.migrar(env);
@@ -482,13 +517,15 @@ function registrarIpcEquipo() {
     const info = servidorEquipo ? servidorEquipo.info() : { activo: false, direcciones: [], conectados: [] };
     return { modo: 'principal', permitido: equipoPermitido(), ...info };
   });
-  h('equipo:activar', async () => {
+  h('equipo:activar', async (args) => {
+    await exigirAdminDeSesion(args?.sesion);
     if (modoApp === 'cliente') throw new Error('Solo la PC principal comparte el CRM en la red.');
-    if (!equipoPermitido()) throw Object.assign(new Error('Tu plan es para 1 usuario. Para trabajar desde varias PC, cambia a un plan de 2 o más usuarios en Licencia.'), { code: 'PLAN_UN_USUARIO' });
+    if (!equipoPermitido()) throw Object.assign(new Error('Tu licencia es para 1 usuario. Para trabajar desde varias PC necesitas una licencia de 2 o más usuarios: cómprala en tu cuenta AllNovaTech (Configuración → Licencia).'), { code: 'PLAN_UN_USUARIO' });
     const info = await iniciarServidorEquipo();
     return { modo: 'principal', permitido: true, ...info };
   });
-  h('equipo:desactivar', async () => {
+  h('equipo:desactivar', async (args) => {
+    await exigirAdminDeSesion(args?.sesion);
     if (modoApp === 'cliente') throw new Error('Solo la PC principal comparte el CRM en la red.');
     if (servidorEquipo) await servidorEquipo.detener();
     const c = leerConfig();
@@ -504,13 +541,15 @@ function registrarIpcEquipo() {
     return accesoRemoto;
   };
   h('remoto:estado', async () => remoto().info());
-  h('remoto:activar', async () => {
+  h('remoto:activar', async (args) => {
+    await exigirAdminDeSesion(args?.sesion);
     const info = remoto().activar();
     guardarConfig({ ...leerConfig(), remoto: { activo: true } });
     log('[remoto] acceso desde fuera activado');
     return info;
   });
-  h('remoto:desactivar', async () => {
+  h('remoto:desactivar', async (args) => {
+    await exigirAdminDeSesion(args?.sesion);
     const info = await remoto().desactivar();
     const c = leerConfig();
     delete c.remoto;
@@ -518,14 +557,17 @@ function registrarIpcEquipo() {
     log('[remoto] acceso desde fuera desactivado');
     return info;
   });
-  h('remoto:vincular', async () => remoto().crearCodigoVinculo());
-  h('remoto:anularVinculo', async () => remoto().anularVinculo());
-  h('remoto:quitarDispositivo', async ({ id }) => {
+  // Vincular un celular abre el CRM desde fuera: solo un Administrador de la empresa.
+  h('remoto:vincular', async (args) => { await exigirAdminDeSesion(args?.sesion); return remoto().crearCodigoVinculo(); });
+  h('remoto:anularVinculo', async (args) => { await exigirAdminDeSesion(args?.sesion); return remoto().anularVinculo(); });
+  h('remoto:quitarDispositivo', async ({ id, sesion } = {}) => {
+    await exigirAdminDeSesion(sesion);
     const info = remoto().revocarDispositivo(id);
     log('[remoto] dispositivo quitado');
     return info;
   });
-  h('remoto:cambiarEnlace', async () => {
+  h('remoto:cambiarEnlace', async (args) => {
+    await exigirAdminDeSesion(args?.sesion);
     const info = await remoto().cambiarEnlace();
     log('[remoto] enlace cambiado');
     return info;
@@ -551,25 +593,33 @@ async function reiniciarBackend(ruta = 'login') {
 }
 
 /**
- * Refresco con la oficina de licencias (sin Internet no pasa nada): al abrir,
- * cada 6 h y, mientras hay un pago en curso, cada minuto para que la licencia
- * llegue sola apenas Izipay confirme.
+ * ¿El asistente de primera ejecución sigue abierto (base sin configurar)?
+ * Mientras tanto no se reinicia el backend ni se mueve la ventana: la licencia
+ * activada en el asistente se aplica al terminarlo (licencia:aplicar).
+ */
+async function instalacionPendiente() {
+  try { return !(await backend.estado(ctx.puertoApp))?.configurado; } catch (_) { return false; }
+}
+
+/** Reinicia el backend con la licencia nueva, salvo en medio del asistente. */
+async function reiniciarSiCorresponde(ruta = 'dashboard') {
+  if (await instalacionPendiente()) { log('[licencia] cambió durante el asistente; se aplica al terminarlo'); return false; }
+  setTimeout(() => reiniciarBackend(ruta).catch((x) => log(`[licencia] reinicio: ${x.message}`)), 300);
+  return true;
+}
+
+/**
+ * Refresco con la oficina de licencias (sin Internet no pasa nada): al abrir y
+ * cada 6 h. Trae la renovación hecha en la cuenta web y detecta anulaciones.
  */
 function refrescarLicenciaEnSegundoPlano() {
-  // Si el asistente no llegó a registrar la prueba gratis, se toman los datos
-  // de la empresa instalada para que `refrescar` la registre sola.
-  const asegurarDatosPrueba = async () => {
-    if (!licencias.faltanDatosPrueba()) return;
-    const r = await postJson('/api/v1/desktop/licencia/datos-prueba', {}, { 'x-allnova-desktop-token': secretos.desktopToken });
-    if (r.status === 200 && r.body?.data && licencias.prepararPrueba(r.body.data)) log('[licencia] prueba sin registrar; se registrará con los datos de la empresa');
-  };
-  const intentar = (forzar) => asegurarDatosPrueba().catch((e) => log(`[licencia] datos de prueba: ${e.message}`)).then(() => licencias.refrescar({ forzar })).then((cambio) => {
-    if (cambio) { log('[licencia] cambió en la oficina; reiniciando'); return reiniciarBackend('dashboard'); }
-    return null;
+  const intentar = (forzar) => licencias.refrescar({ forzar }).then((cambio) => {
+    if (!cambio && !licencias.cambioParaBackend()) return null;
+    log('[licencia] cambió en la oficina');
+    return reiniciarSiCorresponde('dashboard');
   }).catch((e) => log(`[licencia] refresco: ${e.message}`));
   setTimeout(() => intentar(true), 30 * 1000);
   setInterval(() => intentar(true), 6 * 60 * 60 * 1000).unref();
-  setInterval(() => { if (leerConfig().licOrden && !ocupado) intentar(true); }, 60 * 1000).unref();
 }
 
 // ── Respaldo diario ─────────────────────────────────────────────────────
@@ -582,7 +632,7 @@ function programarRespaldoDiario() {
     if (!(await hayDatos())) return;
     ocupado = true;
     try {
-      await respaldos.crear({ motivo: 'diario', copiaA: config.carpetaCopia });
+      anotarCopia(await respaldos.crear({ motivo: 'diario', copiaA: config.carpetaCopia }));
       guardarConfig({ ...leerConfig(), ultimoRespaldoDiario: new Date().toISOString(), ultimoError: null });
     } catch (e) {
       log(`[respaldo] diario falló: ${e.message}`);
@@ -678,6 +728,21 @@ async function confirmar(opciones) {
   return (await dialog.showMessageBox(ventana, opciones)).response;
 }
 
+/**
+ * La sesión del CRM que pide la acción es de un Administrador de su empresa
+ * (lo responde el backend: /pc-empresas/actual → es_admin). Sin sesión o sin
+ * serlo, se rechaza: cualquier usuario con la app abierta podía ver el código de
+ * recuperación, restaurar un respaldo o vincular un celular.
+ */
+async function exigirAdminDeSesion(sesion) {
+  if (!sesion) throw Object.assign(new Error('Entra al CRM como Administrador para hacer esto.'), { code: 'SESION' });
+  const r = await getJson('/api/v1/pc-empresas/actual', { authorization: `Bearer ${sesion}` });
+  if (r.status === 401) throw Object.assign(new Error('Tu sesión venció. Vuelve a entrar al CRM.'), { code: 'SESION' });
+  if (r.status !== 200 || r.body?.data?.es_admin !== true) {
+    throw Object.assign(new Error('Solo un Administrador de la empresa puede hacerlo.'), { code: 'SIN_PERMISO' });
+  }
+}
+
 function normalizarCodigo(c) { return String(c || '').toUpperCase().replace(/[^A-Z0-9]/g, ''); }
 
 /** Restauración guiada (IPC y autoprueba): confirmar → detener backend → restaurar → reiniciar. */
@@ -703,10 +768,16 @@ async function restaurarFlujo({ archivo, codigo }) {
   try {
     await ventana.loadFile(paths.splash);
     await backend.detener();
+    // restaurar() ya dejó en `secretos` las claves del respaldo (si traía): el
+    // backend arranca con ellas y lee los tokens restaurados.
     const r = await respaldos.restaurar({ archivo, codigo: codigo || null });
     ctx.origen = await backend.iniciar({ puerto: ctx.puertoApp, databaseUrl: ctx.databaseUrl, secretos, ...licBackend(), migrar: true });
     await ventana.loadURL(`${ctx.origen}/login?restaurado=1`);
-    return { restaurado: r.restaurado.empresa, seguridad: path.basename(r.seguridad) };
+    const aviso = r.claves?.aviso || null;
+    if (aviso && !autoprueba) {
+      dialog.showMessageBox(ventana, { type: 'warning', title: 'ALLNOVATECH CRM', message: 'Respaldo restaurado: revisa las conexiones.', detail: aviso }).catch(() => {});
+    }
+    return { restaurado: r.restaurado.empresa, seguridad: path.basename(r.seguridad), claves: r.claves?.accion || null, aviso };
   } catch (e) {
     // Volver a levantar el CRM con lo que haya (la base actual no se tocó si falló antes del intercambio).
     try { ctx.origen = await backend.iniciar({ puerto: ctx.puertoApp, databaseUrl: ctx.databaseUrl, secretos, ...licBackend(), migrar: true }); await ventana.loadURL(`${ctx.origen}/login`); } catch (_) {}
@@ -719,63 +790,61 @@ function registrarIpc() {
   if (ipcRegistrado) return;
   ipcRegistrado = true;
 
-  manejar('app:version', async () => ({ version: app.getVersion(), edicion: licBackend().edicion }));
+  manejar('app:version', async () => ({ version: app.getVersion(), edicion: (!app.isPackaged && process.env.ALLNOVA_EDICION) || licencias.paraBackend().edicion }));
 
-  // Solo se abre la página de pago de la propia oficina.
-  const abrirPago = (url) => {
-    if (!String(url || '').startsWith(LICENCIAS_API + '/')) throw new Error('Enlace de pago no reconocido.');
-    return shell.openExternal(url);
-  };
-  const reiniciarLuego = (ruta) => setTimeout(() => reiniciarBackend(ruta).catch((x) => log(`[licencia] reinicio: ${x.message}`)), 300);
-  manejar('licencia:estado', async () => ({ ...licencias.estado(), installation_id: licencias.installationId(), pago_en_curso: !!leerConfig().licOrden }));
+  // Sin prueba gratis ni compra en el programa: la licencia se compra o renueva en
+  // la cuenta web y aquí solo se activa (con la cuenta o con una clave ALLN-…).
+  const conEquipo = (e) => ({ ...e, installation_id: licencias.installationId() });
+  manejar('licencia:estado', async () => conEquipo(licencias.estado()));
+  // «Tengo una clave». En medio del asistente no se reinicia: se aplica al terminarlo.
   manejar('licencia:activar', async ({ clave }) => {
     const e = await licencias.activar(clave);
-    reiniciarLuego('dashboard');
-    return e;
+    return { ...conEquipo(e), reiniciando: await reiniciarSiCorresponde('dashboard') };
   });
-  // Prueba gratis en la oficina: con los datos de la empresa recién creada.
-  manejar('licencia:prueba', async ({ cliente, contacto, ruc }) => {
-    const antes = licencias.estado();
-    const e = await licencias.pedirPrueba({ cliente, contacto, ruc });
-    if (antes.edicion !== e.edicion || antes.modo !== e.modo) reiniciarLuego('login');
-    return e;
-  });
-  manejar('licencia:planes', async () => licencias.planes());
-  // Compra / renovación: la página de pago de Izipay se abre en el navegador.
-  manejar('licencia:comprar', async (datos) => {
-    const r = await licencias.comprar(datos || {});
-    await abrirPago(r.url_pago);
-    return r;
-  });
-  manejar('licencia:pagar', async (datos) => {
-    const r = await licencias.pagar(datos || {});
-    await abrirPago(r.url_pago);
-    return r;
-  });
-  manejar('licencia:cancelarPago', async () => {
-    licencias.cancelarPago();
-    log('[licencia] el usuario dejó de esperar el pago');
-    return { ...licencias.estado(), installation_id: licencias.installationId(), pago_en_curso: false };
-  });
-  // Cuenta AllNovaTech: se abre all-novatech.com/mi-cuenta/conectar/ con el código; la pantalla consulta el resultado.
+  // Cuenta AllNovaTech: se abre all-novatech.com/mi-cuenta/… en el navegador (solo esas páginas).
   const abrirCuenta = (url) => {
     if (!/^https:\/\/(www\.)?all-novatech\.com\/mi-cuenta\//.test(String(url || ''))) throw new Error('Enlace de cuenta no reconocido.');
     return shell.openExternal(url);
   };
+  // Enlazar a la cuenta una PC que ya tiene licencia (para ver equipos y soporte en la web).
   manejar('licencia:cuentaIniciar', async () => {
     const r = await licencias.iniciarCuenta();
     await abrirCuenta(r.url);
     return r;
   });
   manejar('licencia:cuentaEstado', async ({ codigo }) => licencias.estadoCuenta(codigo));
-  // «Ya tengo cuenta» en el asistente de instalación (la PC todavía no está registrada).
+  // «Entrar con mi cuenta AllNovaTech» para activar: pide el código y abre la web;
+  // la pantalla consulta cada pocos segundos con licencia:cuentaActivar.
   manejar('licencia:cuentaPreviaIniciar', async () => {
     const r = await licencias.iniciarCuentaPrevia();
     await abrirCuenta(r.url);
     return r;
   });
-  manejar('licencia:cuentaPreviaEstado', async ({ codigo }) => licencias.estadoCuentaPrevia(codigo));
-  manejar('licencia:verCuenta', async () => { await abrirCuenta('https://all-novatech.com/mi-cuenta/'); return true; });
+  // Confirmado el código en la web, activa la primera licencia disponible de la cuenta.
+  manejar('licencia:cuentaActivar', async ({ codigo }) => {
+    const r = await licencias.activarConCuenta(codigo);
+    if (!r.activada) return r;
+    return { ...r, estado: { ...conEquipo(r.estado), reiniciando: await reiniciarSiCorresponde('dashboard') } };
+  });
+  // Páginas de la cuenta: inicio, «Mis licencias» o directo a comprar.
+  const PAGINAS_CUENTA = {
+    inicio: 'https://all-novatech.com/mi-cuenta/',
+    licencias: PAGINA_LICENCIAS,
+    comprar: `${PAGINA_LICENCIAS}#comprar`
+  };
+  manejar('licencia:verCuenta', async (args) => {
+    await abrirCuenta(Object.hasOwn(PAGINAS_CUENTA, String(args?.pagina)) ? PAGINAS_CUENTA[args.pagina] : PAGINAS_CUENTA.inicio);
+    return true;
+  });
+  // Fin del asistente: si se activó una licencia, el backend arranca con ella y abre el login.
+  manejar('licencia:aplicar', async (args) => {
+    if (!licencias.cambioParaBackend() || await instalacionPendiente()) return { reiniciando: false };
+    const email = String(args?.email || '').trim();
+    const ruta = /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) && email.length <= 254
+      ? `login?email=${encodeURIComponent(email)}&instalado=1` : 'login?instalado=1';
+    setTimeout(() => reiniciarBackend(ruta).catch((x) => log(`[licencia] reinicio: ${x.message}`)), 300);
+    return { reiniciando: true };
+  });
   manejar('licencia:soporte', async (datos) => {
     const e = licencias.estado();
     const wa = whatsapp ? whatsapp.estado() : null;
@@ -788,10 +857,12 @@ function registrarIpc() {
     return licencias.soporte({ ...(datos || {}), diagnostico });
   });
   manejar('licencia:revisar', async () => {
-    if (await licencias.refrescar({ forzar: true })) reiniciarLuego('dashboard');
-    return licencias.estado();
+    const cambio = await licencias.refrescar({ forzar: true });
+    const reiniciando = cambio || licencias.cambioParaBackend() ? await reiniciarSiCorresponde('dashboard') : false;
+    return { ...licencias.estado(), reiniciando };
   });
-  manejar('licencia:desactivar', async () => {
+  manejar('licencia:desactivar', async (args) => {
+    await exigirAdminDeSesion(args?.sesion);
     const r = await licencias.desactivar();
     setTimeout(() => reiniciarBackend('login').catch((x) => log(`[licencia] reinicio: ${x.message}`)), 300);
     return r;
@@ -804,6 +875,7 @@ function registrarIpc() {
       carpetaCopia: config.carpetaCopia || null,
       ultimoDiario: config.ultimoRespaldoDiario || null,
       ultimoError: config.ultimoError || null,
+      errorCopia: config.errorCopia || null,
       pruebaRestauracion: config.pruebaRestauracion || null,
       codigoMostrado: !!secretos.codigoMostrado,
       lista: respaldos.listar().slice(0, 30).map(({ archivo, nombre, bytes, creado_en, motivo, empresa, conteos, app_version, error }) =>
@@ -815,7 +887,7 @@ function registrarIpc() {
     if (ocupado) throw Object.assign(new Error('Ya hay un respaldo en curso.'), { code: 'OCUPADO' });
     ocupado = true;
     try {
-      const r = await respaldos.crear({ motivo: 'manual', copiaA: leerConfig().carpetaCopia });
+      const r = anotarCopia(await respaldos.crear({ motivo: 'manual', copiaA: leerConfig().carpetaCopia }));
       return { nombre: path.basename(r.archivo), cabecera: r.cabecera };
     } finally { ocupado = false; }
   });
@@ -833,13 +905,14 @@ function registrarIpc() {
       properties: ['openDirectory', 'createDirectory']
     });
     if (r.canceled || !r.filePaths[0]) return null;
-    guardarConfig({ ...leerConfig(), carpetaCopia: r.filePaths[0] });
+    guardarConfig({ ...leerConfig(), carpetaCopia: r.filePaths[0], errorCopia: null });
     return r.filePaths[0];
   });
 
   manejar('respaldos:quitarCopia', async () => {
     const c = leerConfig();
     delete c.carpetaCopia;
+    delete c.errorCopia;
     guardarConfig(c);
     return true;
   });
@@ -860,11 +933,17 @@ function registrarIpc() {
     return { empresa, conteos, creado_en, app_version, motivo, compatible: v.compatible };
   });
 
-  manejar('respaldos:restaurar', restaurarFlujo);
+  // Restaurar reemplaza la base de la PC: solo un Administrador con sesión abierta.
+  manejar('respaldos:restaurar', async (args) => { await exigirAdminDeSesion(args?.sesion); return restaurarFlujo(args); });
 
   // El código se puede volver a ver (es una instalación local de una sola
   // empresa); queda registrado si ya se confirmó que fue guardado.
-  manejar('codigo:ver', async () => ({ codigo: secretos.codigoRecuperacion, mostrado: !!secretos.codigoMostrado }));
+  // Recién instalado (aún sin confirmar que se guardó) se muestra sin sesión; después,
+  // solo a un Administrador: con el código se cambia la contraseña de un administrador.
+  manejar('codigo:ver', async (args) => {
+    if (secretos.codigoMostrado) await exigirAdminDeSesion(args?.sesion);
+    return { codigo: secretos.codigoRecuperacion, mostrado: !!secretos.codigoMostrado };
+  });
   manejar('codigo:confirmar', async () => {
     secretos.codigoMostrado = true;
     guardarSecretos(paths.secretos, secretos);
@@ -917,14 +996,16 @@ function registrarIpc() {
     log(`[acceso] sesión con la cuenta ${e.cuenta}`);
     return { conectado: true, sesion: r.body?.data };
   });
-  manejar('acceso:recuperar', async ({ email, codigo, password }) => {
+  manejar('acceso:recuperar', async ({ email, codigo, password, id_empresa }) => {
     const a = Buffer.from(normalizarCodigo(codigo));
     const b = Buffer.from(normalizarCodigo(secretos.codigoRecuperacion));
     if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
       throw Object.assign(new Error('El código de recuperación no es correcto.'), { code: 'CODIGO_INCORRECTO' });
     }
-    const r = await postJson('/api/v1/desktop/restablecer-admin', { email, password }, { 'x-allnova-desktop-token': secretos.desktopToken });
+    const r = await postJson('/api/v1/desktop/restablecer-admin', { email, password, id_empresa: id_empresa ?? null }, { 'x-allnova-desktop-token': secretos.desktopToken });
     if (r.status !== 200) throw Object.assign(new Error(r.body?.mensaje || 'No se pudo restablecer la contraseña.'), { code: r.body?.code });
+    // Varias empresas en la PC: primero hay que elegir la empresa del administrador.
+    if (r.body?.data?.elegir_empresa) return { elegir_empresa: true, empresas: r.body.data.empresas || [] };
     return true;
   });
 }
@@ -934,7 +1015,8 @@ function iniciarWhatsapp() {
   const conToken = { 'x-allnova-desktop-token': secretos.desktopToken };
   const backendPost = async (ruta, body) => {
     const r = await postJson(ruta, body, conToken);
-    if (r.status !== 200) throw new Error(r.body?.mensaje || `El CRM respondió ${r.status}.`);
+    // status: el buzón distingue «reintentar» (5xx, sesión) de «inválido, descartar» (4xx).
+    if (r.status !== 200) throw Object.assign(new Error(r.body?.mensaje || `El CRM respondió ${r.status}.`), { status: r.status });
     return r.body?.data;
   };
   whatsapp = new PuenteWhatsApp({
@@ -942,7 +1024,12 @@ function iniciarWhatsapp() {
     licencia: () => licencias.leerToken(),
     secretos: () => secretos,
     guardarSecretos: (s) => guardarSecretos(paths.secretos, s),
-    entregar: (payload) => backendPost('/api/v1/desktop/whatsapp/entrante', { payload }),
+    // El mismo buzón trae los envíos y escaneos de los formularios/QR públicos.
+    entregar: (payload) => (payload && payload.object === 'allnova_formulario'
+      ? backendPost('/api/v1/desktop/formularios/entrante', { payload })
+      : payload && payload.object === 'allnova_sitio'
+        ? backendPost('/api/v1/desktop/sitios/entrante', { payload })
+        : backendPost('/api/v1/desktop/whatsapp/entrante', { payload })),
     guardarConexion: (d, idEmpresa) => backendPost('/api/v1/desktop/whatsapp/conectar', { ...d, id_empresa: idEmpresa ?? undefined }),
     borrarConexion: (idEmpresa) => backendPost('/api/v1/desktop/whatsapp/desconectar', { id_empresa: idEmpresa ?? undefined }),
     numerosDeEmpresa: async (idEmpresa) => (await backendPost('/api/v1/desktop/whatsapp/numeros', { id_empresa: idEmpresa ?? undefined }))?.numeros || [],
@@ -950,6 +1037,24 @@ function iniciarWhatsapp() {
     log
   });
   whatsapp.iniciar();
+  // Formularios y QR públicos: se publican en el puente (24/7) y sus envíos vuelven por el buzón.
+  formulariosPuente = new FormulariosPuente({
+    url: PUENTE_WHATSAPP,
+    puente: whatsapp,
+    leerPublicos: () => backendPost('/api/v1/desktop/formularios/publicos', {}),
+    log
+  });
+  formulariosPuente.iniciar();
+  // Landing pages y catálogo: el puente los sirve 24/7; sus envíos y clics vuelven por el buzón.
+  sitiosPuente = new SitiosPuente({
+    url: PUENTE_WHATSAPP,
+    puente: whatsapp,
+    leerSitios: () => backendPost('/api/v1/desktop/sitios/publicos', {}),
+    leerMedio: leerUploadPublico,
+    optimizar: optimizarImagenWeb,
+    log
+  });
+  sitiosPuente.iniciar();
   conexionMeta = new ConexionMeta({
     url: PUENTE_WHATSAPP,
     licencia: () => licencias.leerToken(),
@@ -972,6 +1077,40 @@ function iniciarWhatsapp() {
   });
 }
 
+/**
+ * Imagen de /uploads leída del disco con las MISMAS reglas que el estático
+ * público del backend (sin las carpetas privadas): así se publica en el puente
+ * sin pasar por el límite de peticiones del CRM.
+ */
+async function leerUploadPublico(ruta) {
+  const raiz = path.resolve(paths.archivos, 'uploads');
+  const rel = decodeURIComponent(String(ruta).replace(/^\/uploads\//, ''));
+  const segs = rel.split(/[\\/]/);
+  if (segs[0] === 'leads' || (segs[0] === 'empresas' && segs.length > 2 && ['notas', 'contactos', 'leads', 'oportunidades', 'digitales', 'chat-interno', 'documentos', 'adjuntos'].includes(segs[2]))) {
+    throw new Error('carpeta privada');
+  }
+  const archivo = path.resolve(raiz, rel);
+  if (!archivo.startsWith(raiz + path.sep)) throw new Error('ruta no válida');
+  return fs.promises.readFile(archivo);
+}
+
+/** Achica una imagen para la web (máx. 1600 px). PNG chico se deja (puede tener transparencia). */
+function optimizarImagenWeb(datos, tipo) {
+  try {
+    const { nativeImage } = require('electron');
+    const img = nativeImage.createFromBuffer(datos);
+    if (img.isEmpty()) return null;
+    const { width } = img.getSize();
+    if (tipo === 'image/png' && datos.length <= 600 * 1024 && width <= 1600) return null;
+    const r = width > 1600 ? img.resize({ width: 1600, quality: 'good' }) : img;
+    if (tipo === 'image/png') {
+      const png = r.toPNG();
+      if (png.length <= 1200 * 1024) return { datos: png, tipo: 'image/png' };
+    }
+    return { datos: r.toJPEG(82), tipo: 'image/jpeg' };
+  } catch (_) { return null; }
+}
+
 // ── Acceso desde fuera de la oficina ────────────────────────────────────
 function iniciarAccesoRemoto() {
   if (accesoRemoto) return;
@@ -990,6 +1129,8 @@ function iniciarAccesoRemoto() {
 async function apagar() {
   if (cerrando) return;
   cerrando = true;
+  try { if (formulariosPuente) formulariosPuente.detener(); } catch (_) { /* nada */ }
+  try { if (sitiosPuente) sitiosPuente.detener(); } catch (_) { /* nada */ }
   try { if (whatsapp) whatsapp.detener(); } catch (_) { /* nada */ }
   try { if (accesoRemoto) await accesoRemoto.desactivar(); } catch (_) { /* nada */ }
   try { if (servidorEquipo) await servidorEquipo.detener(); } catch (_) { /* nada */ }

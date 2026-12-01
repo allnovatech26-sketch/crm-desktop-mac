@@ -7,14 +7,14 @@
  *   solo está la llave pública, así que se valida SIN Internet.
  * - La PC se identifica con su `machine` (sale del MachineGuid de Windows) y
  *   un `secreto` propio que nunca se muestra.
- * - Prueba gratis: una por PC, registrada en la oficina con el nombre de la
- *   empresa y un contacto. Mientras no se registra (sin Internet), hay un uso
- *   provisional local.
- * - Compra / renovación: la oficina devuelve una página de pago Izipay que se
- *   abre en el navegador; al confirmarse el pago la licencia llega sola.
- * - Clave ALLN-…: ventas por transferencia, efectivo o distribuidores.
- * - Vencida, anulada o sin validar por mucho tiempo → solo lectura (nunca se
- *   borra nada).
+ * - Sin prueba gratis: el CRM se usa solo con una licencia pagada, que se
+ *   compra o renueva en la cuenta del cliente (all-novatech.com → Mi cuenta →
+ *   Mis licencias). En el programa ya no se compra ni se paga.
+ * - Activar: «Entrar con mi cuenta AllNovaTech» (código de enlace previo; se
+ *   activa la primera clave disponible de la cuenta) o pegar una clave ALLN-….
+ * - Sin licencia, vencida, anulada o sin validar por mucho tiempo → solo
+ *   lectura (nunca se borra nada). Las licencias ya firmadas (también las de
+ *   prueba emitidas antes) siguen valiendo hasta su vencimiento.
  */
 const os = require('os');
 const crypto = require('crypto');
@@ -22,13 +22,17 @@ const { execFileSync } = require('child_process');
 const LLAVE_PUBLICA = require('./llave-licencia');
 
 const PRODUCTO = 'crmdesktop';
-const DIAS_PROVISIONAL = 14;   // sin registro en la oficina (sin Internet al instalar)
 const DIAS_GRACIA = 15;        // sin conectarse después de revalidar_hasta
 const EDICIONES = ['essential_ind', 'essential_eq', 'pro_desktop'];
 // Un solo producto con todo incluido; lo que cambia entre planes es la cantidad
 // de usuarios, que viene firmada en la licencia (campo usuarios).
 const EDICION_COMPLETA = 'pro_desktop';
-const USUARIOS_PRUEBA = 2;
+const RX_CLAVE = /^ALLN(-[A-Z0-9]{5}){4}$/;
+// Restos de versiones con prueba gratis y compra en el programa: se borran al refrescar o activar.
+const CLAVES_ANTIGUAS = ['pruebaDatos', 'pruebaError', 'pruebaNegada', 'licOrden', 'licOrdenEn'];
+const sinAntiguas = () => Object.fromEntries(CLAVES_ANTIGUAS.map((x) => [x, null]));
+/** Página de la cuenta del cliente donde se compran y renuevan las licencias. */
+const PAGINA_LICENCIAS = 'https://all-novatech.com/mi-cuenta/licencias/';
 
 const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
 const llave = crypto.createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(LLAVE_PUBLICA, 'base64')]), format: 'der', type: 'spki' });
@@ -59,9 +63,6 @@ const fechaLocal = (ms) => { const d = new Date(ms); d.setMinutes(d.getMinutes()
 const hoy = () => fechaLocal(Date.now());
 const sumarDias = (iso, n) => { const d = new Date(`${iso}T12:00:00`); d.setDate(d.getDate() + n); return d.toISOString().slice(0, 10); };
 const diasEntre = (a, b) => Math.round((new Date(`${b}T12:00:00`) - new Date(`${a}T12:00:00`)) / 864e5);
-
-/** Horas que la app espera la confirmación de un pago abierto en el navegador. */
-const HORAS_PAGO_ABIERTO = 3;
 
 class LicenseAgent {
   /**
@@ -125,15 +126,17 @@ class LicenseAgent {
 
   // ── estado ───────────────────────────────────────────────────────────────
   /**
-   * { tipo: 'prueba'|'licencia', edicion, modo: 'completo'|'solo_lectura', motivo,
-   *   plan?, cliente?, vence?, dias_restantes?, clave?, usuarios?, equipos?, provisional?, pago_disponible? }
+   * { tipo: 'prueba'|'licencia'|'sin_licencia', edicion, modo: 'completo'|'solo_lectura', motivo,
+   *   plan?, cliente?, vence?, dias_restantes?, clave?, usuarios?, equipos?, cuenta? }
+   * tipo 'prueba' = licencia de prueba que la oficina firmó antes de dejar de darlas.
+   * motivo: ok | prueba | vencida | prueba_vencida | revocada | sin_validar | otro_equipo | sin_licencia
    */
   estado() {
     const c = this._cfg();
     if (!c.instaladoEn) this._cfg({ instaladoEn: new Date().toISOString() });
     const h = hoy();
     const lic = leerToken(this.leerToken());
-    const extra = { pago_disponible: !!c.licInfo?.pago_disponible, provisional: false, cuenta: c.licInfo?.cuenta || null };
+    const extra = { cuenta: c.licInfo?.cuenta || null };
     if (lic) {
       const edicion = EDICIONES.includes(lic.edicion) ? lic.edicion : EDICION_COMPLETA;
       const prueba = lic.plan === 'PRUEBA';
@@ -148,15 +151,9 @@ class LicenseAgent {
       return { ...base, modo: 'completo', motivo: prueba ? 'prueba' : 'ok', dias_restantes: vence ? diasEntre(h, vence) : null };
     }
     if (c.licAnulada) return { tipo: 'licencia', edicion: EDICION_COMPLETA, usuarios: 1, modo: 'solo_lectura', motivo: 'revocada', ...extra };
-    if (c.pruebaNegada) return { tipo: 'prueba', edicion: EDICION_COMPLETA, usuarios: 1, modo: 'solo_lectura', motivo: 'prueba_usada', detalle: c.pruebaNegada, ...extra };
-    // Sin licencia de la oficina: uso provisional local mientras se registra la prueba.
-    const desde = fechaLocal(new Date(this._cfg().instaladoEn).getTime());
-    const hasta = sumarDias(desde, DIAS_PROVISIONAL);
-    const vencida = hasta < h;
-    return {
-      tipo: 'prueba', edicion: EDICION_COMPLETA, usuarios: USUARIOS_PRUEBA, modo: vencida ? 'solo_lectura' : 'completo', motivo: vencida ? 'prueba_vencida' : 'prueba',
-      vence: hasta, dias_restantes: Math.max(0, diasEntre(h, hasta)), ...extra, provisional: true, pendiente: c.pruebaError || null
-    };
+    // Sin licencia (ya no hay prueba gratis): solo lectura hasta activar una.
+    // Instalar, entrar y consultar sí se puede.
+    return { tipo: 'sin_licencia', edicion: EDICION_COMPLETA, usuarios: 1, modo: 'solo_lectura', motivo: 'sin_licencia', ...extra };
   }
 
   /** Lo que el backend necesita (env): edición y estado de la licencia. */
@@ -167,6 +164,23 @@ class LicenseAgent {
       licencia: JSON.stringify({ modo: e.modo, motivo: e.motivo, tipo: e.tipo, usuarios: Number(e.usuarios) > 0 ? Number(e.usuarios) : null, empresas: Number(e.empresas) > 0 ? Number(e.empresas) : null, prueba_hasta: e.tipo === 'prueba' ? e.vence || null : null, dias_restantes: e.dias_restantes ?? null, vence: e.vence || null })
     };
   }
+
+  /** paraBackend() sin dias_restantes (baja cada día): cambia solo si cambia algo real. */
+  _huellaBackend() {
+    const b = this.paraBackend();
+    const l = JSON.parse(b.licencia);
+    delete l.dias_restantes;
+    return `${b.edicion}|${JSON.stringify(l)}`;
+  }
+
+  /** Lo que se le entregó al backend al arrancar (index.js → licBackend). */
+  marcarEntregada() { this._entregada = this._huellaBackend(); }
+
+  /**
+   * true si el backend corre con una licencia distinta de la vigente, por
+   * ejemplo si venció o pasó la gracia sin validar con el CRM abierto.
+   */
+  cambioParaBackend() { return !!this._entregada && this._huellaBackend() !== this._entregada; }
 
   // ── llamadas a la oficina: POST JSON con producto, machine y secreto; errores en {detail} ──
   async _llamar(ruta, cuerpo, metodo = 'POST') {
@@ -186,14 +200,14 @@ class LicenseAgent {
 
   _guardarInfo(j) {
     const cuenta = 'cuenta' in j ? (j.cuenta || null) : (this._cfg().licInfo?.cuenta || null);
-    this._cfg({ licInfo: { estado: j.estado || null, pago_disponible: !!j.pago_disponible, expira: j.expira || null, cuenta, visto: new Date().toISOString() } });
+    this._cfg({ licInfo: { estado: j.estado || null, expira: j.expira || null, cuenta, visto: new Date().toISOString() } });
   }
 
   // ── cuenta AllNovaTech (portal del cliente en all-novatech.com/mi-cuenta/) ──
-  /** La PC tiene que estar registrada en la oficina (prueba o licencia), no en uso provisional. */
+  /** La PC tiene que estar registrada en la oficina (con una licencia activada alguna vez). */
   _exigirRegistro() {
     if (!leerToken(this.leerToken())) {
-      throw Object.assign(new Error('Primero registra tu prueba gratis o activa tu licencia (necesita Internet).'), { code: 'SIN_REGISTRO' });
+      throw Object.assign(new Error('Primero activa tu licencia (necesita Internet).'), { code: 'SIN_REGISTRO' });
     }
   }
 
@@ -206,10 +220,6 @@ class LicenseAgent {
   }
 
   /**
-   * «Ya tengo cuenta» en el asistente: la PC aún no está registrada en la oficina,
-   * así que el código se ata a su secreto. { codigo, url, expira_en }
-   */
-  /**
    * «Entrar con mi cuenta all-novatech.com» en el login: solo dice QUIÉN confirmó el
    * código en la web (su correo). No guarda nada ni cambia la cuenta de la licencia.
    * { conectado, vencido, cuenta }
@@ -220,6 +230,11 @@ class LicenseAgent {
     return { conectado: true, vencido: false, cuenta: j.cuenta ? String(j.cuenta).trim().toLowerCase() : null };
   }
 
+  /**
+   * «Entrar con mi cuenta AllNovaTech» para activar (asistente y Licencia) y para
+   * iniciar sesión: sirve aunque la PC aún no esté registrada en la oficina, porque
+   * el código se ata a su secreto. { codigo, url, expira_en }
+   */
   async iniciarCuentaPrevia() {
     const j = await this._llamar('cuenta/previo/iniciar', {});
     if (!String(j.url || '').startsWith('https://')) throw new Error('La oficina no devolvió un enlace válido.');
@@ -235,7 +250,7 @@ class LicenseAgent {
     if (!j.conectado) return { conectado: false, vencido: !!j.vencido };
     if (j.cuenta) this._cfg({ licInfo: { ...(this._cfg().licInfo || {}), cuenta: j.cuenta } });
     const claves = (Array.isArray(j.claves) ? j.claves : [])
-      .filter((k) => /^ALLN(-[A-Z0-9]{5}){4}$/.test(String(k?.clave || '')))
+      .filter((k) => RX_CLAVE.test(String(k?.clave || '')))
       .map((k) => ({ clave: k.clave, plan: String(k.plan || ''), dias: Number(k.dias) || 0, equipos: Number(k.equipos) || 1 }));
     const e = j.empresa || {};
     return {
@@ -243,6 +258,33 @@ class LicenseAgent {
       empresa: { nombre: String(e.nombre || '').slice(0, 120), ruc: /^\d{11}$/.test(String(e.ruc || '')) ? e.ruc : null, contacto: e.contacto || null },
       claves
     };
+  }
+
+  /**
+   * Con un código de cuenta previa ya confirmado en la web, activa la primera
+   * clave disponible de esa cuenta (la oficina las da en orden: la más nueva
+   * primero). Si una ya no tiene cupo (409) o fue anulada (403/404), prueba la
+   * siguiente. Se puede volver a llamar con el mismo código después de comprar.
+   *   sin confirmar → { activada: false, conectado: false, vencido }
+   *   sin licencias → { activada: false, conectado: true, sinLicencia: true, cuenta, empresa }
+   *   activada      → { activada: true, conectado: true, estado, cuenta, empresa, plan }
+   */
+  async activarConCuenta(codigo) {
+    const c = await this.estadoCuentaPrevia(codigo);
+    if (!c.conectado) return { activada: false, conectado: false, vencido: !!c.vencido };
+    let ultimo = null;
+    for (const k of c.claves) {
+      try {
+        const estado = await this.activar(k.clave, { cliente: c.empresa?.nombre || undefined });
+        this.log(`[licencia] activada con la cuenta ${c.cuenta || ''}`.trim());
+        return { activada: true, conectado: true, estado, cuenta: c.cuenta, empresa: c.empresa, plan: k.plan || null };
+      } catch (e) {
+        if (![403, 404, 409].includes(e.status)) throw e;   // sin red u oficina caída: se reintenta
+        ultimo = e;
+      }
+    }
+    if (ultimo) throw ultimo;   // tenía claves, pero ninguna se pudo usar en este equipo
+    return { activada: false, conectado: true, sinLicencia: true, cuenta: c.cuenta, empresa: c.empresa };
   }
 
   /** { conectado, cuenta, vencido } — al conectarse se recuerda el correo. */
@@ -273,49 +315,19 @@ class LicenseAgent {
     }
   }
 
-  /**
-   * ¿Falta registrar la prueba y no hay de dónde reintentarlo? Pasa si el
-   * asistente no llegó a pedirla (se cerró la app, se instaló desde otra
-   * ventana…): sin licencia, sin datos guardados, sin negativa ni compra.
-   */
-  faltanDatosPrueba() {
-    const c = this._cfg();
-    return !leerToken(this.leerToken()) && !c.pruebaDatos && !c.pruebaNegada && !c.licOrden && !c.licAnulada;
-  }
-
-  /** Guarda los datos de la empresa para que `refrescar` registre la prueba. */
-  prepararPrueba({ cliente, contacto, ruc } = {}) {
-    if (!String(cliente || '').trim() || !String(contacto || '').trim()) return false;
-    this._cfg({ pruebaDatos: { cliente: String(cliente).trim(), contacto: String(contacto).trim(), ruc: ruc || null } });
-    return true;
-  }
-
-  /** Prueba gratis registrada en la oficina (una por PC). */
-  async pedirPrueba({ cliente, contacto, ruc }) {
-    if (!String(cliente || '').trim() || !String(contacto || '').trim()) throw new Error('Para la prueba gratis se necesita el nombre de tu empresa y un correo o celular.');
+  /** «Tengo una clave»: activa una clave ALLN-… en esta PC. Devuelve el estado. */
+  async activar(clave, { cliente } = {}) {
+    const k = String(clave || '').trim().toUpperCase();
+    if (!RX_CLAVE.test(k)) throw Object.assign(new Error('La clave tiene la forma ALLN-XXXXX-XXXXX-XXXXX-XXXXX.'), { code: 'CLAVE_INVALIDA' });
+    let j;
     try {
-      const j = await this._llamar('prueba', { cliente: String(cliente).trim(), contacto: String(contacto).trim(), ruc: /^\d{11}$/.test(String(ruc || '')) ? String(ruc) : undefined });
-      this.guardarToken(j.licencia);
-      this._cfg({ pruebaNegada: null, pruebaError: null, pruebaDatos: null });
-      this.log('[licencia] prueba registrada en la oficina');
-      return this.estado();
+      j = await this._llamar('activar', { clave: k, cliente: String(cliente || '').trim() || this._cfg().licCliente || undefined });
     } catch (e) {
-      if (e.status === 409) this._cfg({ pruebaNegada: String(e.message).slice(0, 200) });
-      else {
-        // Sin red o cualquier otro fallo (oficina caída, 5xx…): se guarda para
-        // reintentarlo al refrescar; si no, la PC quedaría sin prueba para siempre.
-        this._cfg({ pruebaDatos: { cliente, contacto, ruc: ruc || null }, pruebaError: e.red ? null : String(e.message).slice(0, 200) });
-      }
+      if (e.status === 404) e.message = 'Esa clave no existe para ALLNOVATECH CRM Desktop. Revisa que esté bien escrita o cópiala desde Mi cuenta → Mis licencias.';
       throw e;
     }
-  }
-
-  async activar(clave) {
-    const k = String(clave || '').trim().toUpperCase();
-    if (!/^ALLN(-[A-Z0-9]{5}){4}$/.test(k)) throw Object.assign(new Error('La clave tiene la forma ALLN-XXXXX-XXXXX-XXXXX-XXXXX.'), { code: 'CLAVE_INVALIDA' });
-    const j = await this._llamar('activar', { clave: k, cliente: this._cfg().pruebaDatos?.cliente || this._cfg().licCliente || undefined });
     this.guardarToken(j.licencia);
-    this._cfg({ pruebaNegada: null, licAnulada: null });
+    this._cfg({ licAnulada: null, ...sinAntiguas() });
     this.log('[licencia] activada con clave');
     await this.refrescar({ forzar: true }).catch(() => {});
     return this.estado();
@@ -323,20 +335,16 @@ class LicenseAgent {
 
   /**
    * Al abrir y cada pocas horas (sin Internet no pasa nada). Renueva
-   * revalidar_hasta, trae la licencia nueva tras un pago y detecta anulaciones.
-   * Devuelve true si cambió la licencia (para reiniciar el backend).
+   * revalidar_hasta, trae la licencia renovada en la cuenta web y detecta
+   * anulaciones. Devuelve true si cambió la licencia (para reiniciar el backend).
    */
   async refrescar({ forzar = false } = {}) {
-    this._vencerPagoAbandonado();
-    const c = this._cfg();
+    let c = this._cfg();
+    if (CLAVES_ANTIGUAS.some((x) => x in c)) c = this._cfg(sinAntiguas());
     const token = this.leerToken();
-    if (!leerToken(token)) {
-      if (c.pruebaDatos && !c.pruebaNegada) {
-        try { await this.pedirPrueba(c.pruebaDatos); return true; } catch (_) { return false; }
-      }
-      if (!c.licOrden) return false;   // sin compra pendiente no hay nada que consultar
-    }
-    if (!forzar && c.licInfo?.visto && Date.now() - new Date(c.licInfo.visto).getTime() < 60 * 60 * 1000 && !c.licOrden) return false;
+    // Sin licencia no hay nada que consultar: se activa con la cuenta o con una clave.
+    if (!leerToken(token)) return false;
+    if (!forzar && c.licInfo?.visto && Date.now() - new Date(c.licInfo.visto).getTime() < 60 * 60 * 1000) return false;
     let j;
     try { j = await this._llamar('estado', {}); } catch (e) {
       if (e.status === 401 && e.vincular && token) {
@@ -347,7 +355,12 @@ class LicenseAgent {
     this._guardarInfo(j);
     if (j.licencia) {
       if (j.licencia === token) return false;
-      try { this.guardarToken(j.licencia); this._cfg({ licOrden: null, licAnulada: null }); return true; } catch (_) { return false; }
+      // La oficina vuelve a firmar la licencia a diario solo para adelantar
+      // revalidar_hasta: se guarda, pero el backend se reinicia solo si cambia
+      // lo que él usa (plan, edición, usuarios, empresas, vencimiento, modo).
+      const antes = this._huellaBackend();
+      try { this.guardarToken(j.licencia); this._cfg({ licAnulada: null }); } catch (_) { return false; }
+      return this._huellaBackend() !== antes || this.cambioParaBackend();
     }
     if (token && j.estado && j.estado !== 'activa' && j.estado !== 'pendiente') {
       this.borrarToken();
@@ -366,46 +379,6 @@ class LicenseAgent {
     this._cfg({ licInfo: null });
     return { liberada: true };
   }
-
-  // ── compra y renovación con Izipay (la oficina da la página de pago) ──
-  async planes() {
-    const j = await this._llamar(`planes?producto=${PRODUCTO}`, null, 'GET');
-    return { planes: j.planes || [], pagos: !!j.pagos };
-  }
-
-  async comprar({ plan, cliente, contacto, email, ruc }) {
-    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(String(email || ''))) throw new Error('Escribe un correo válido: ahí llega tu comprobante y tu licencia.');
-    const j = await this._llamar('comprar', { plan, cliente, contacto: contacto || email, email, ruc: /^\d{11}$/.test(String(ruc || '')) ? String(ruc) : undefined });
-    this._cfg({ licOrden: j.orden, licOrdenEn: new Date().toISOString(), licCliente: cliente });
-    return { orden: j.orden, url_pago: j.url_pago, monto: j.monto };
-  }
-
-  async pagar({ email } = {}) {
-    const j = await this._llamar('pagar', { email: email || undefined });
-    this._cfg({ licOrden: j.orden, licOrdenEn: new Date().toISOString() });
-    return { orden: j.orden, url_pago: j.url_pago, monto: j.monto, dias: j.dias };
-  }
-
-  /**
-   * «Ya no voy a pagar»: deja de esperar la confirmación. Si igual se paga, la
-   * oficina aplica el pago a este equipo y la licencia llega en la siguiente
-   * consulta (cada 6 h, al abrir el CRM o con «Revisar»).
-   */
-  cancelarPago() {
-    this._cfg({ licOrden: null, licOrdenEn: null });
-    return true;
-  }
-
-  /** Un pago abierto y no confirmado en 3 h se da por abandonado (antes se esperaba para siempre). */
-  _vencerPagoAbandonado(ahora = Date.now()) {
-    const c = this._cfg();
-    if (!c.licOrden) return false;
-    if (!c.licOrdenEn) { this._cfg({ licOrdenEn: new Date(ahora).toISOString() }); return false; }   // orden de una versión anterior
-    if (ahora - new Date(c.licOrdenEn).getTime() < HORAS_PAGO_ABIERTO * 36e5) return false;
-    this._cfg({ licOrden: null, licOrdenEn: null });
-    this.log(`[licencia] el pago ${c.licOrden} no se confirmó en ${HORAS_PAGO_ABIERTO} h: se deja de esperar`);
-    return true;
-  }
 }
 
-module.exports = { LicenseAgent, leerToken, PRODUCTO, DIAS_PROVISIONAL, EDICION_COMPLETA, USUARIOS_PRUEBA };
+module.exports = { LicenseAgent, leerToken, PRODUCTO, EDICION_COMPLETA, PAGINA_LICENCIAS };

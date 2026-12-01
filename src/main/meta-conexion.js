@@ -72,7 +72,7 @@ class ConexionMeta {
     }
     const licencia = this.o.licencia();
     if (!licencia) {
-      throw Object.assign(new Error('Para conectar Facebook, la prueba gratis o la licencia debe estar registrada en ALLNOVATECH. El CRM lo intenta solo cuando hay Internet; si en unos minutos sigue igual, abre Configuración → Licencia.'), { code: 'SIN_LICENCIA' });
+      throw Object.assign(new Error('Para conectar Facebook, primero activa tu licencia en Configuración → Licencia (con tu cuenta AllNovaTech o con tu clave).'), { code: 'SIN_LICENCIA' });
     }
     const s = this._llaves();
     const j = await this._pedir('/v1/meta/sesion', {

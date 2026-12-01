@@ -17,6 +17,12 @@ const crypto = require('crypto');
 const WebSocket = require('ws');
 
 const ESPERA_SESION_MS = 30 * 60e3;
+/** Tras un fallo de entrega, en cuánto se reconecta para que el puente reenvíe lo pendiente. */
+const ESPERA_REINTENTO_MS = 15e3;
+/** Intentos por mensaje antes de descartarlo (con 15 s entre intentos ≈ 2 min). */
+const MAX_INTENTOS_ENTREGA = 8;
+/** Ids entregados que se recuerdan para no procesar dos veces un reenvío. */
+const MAX_RECORDADOS = 2000;
 
 function descifrar(privadaPem, carga) {
   const c = JSON.parse(carga);
@@ -66,7 +72,7 @@ class PuenteWhatsApp {
   _licencia() {
     const t = this.o.licencia();
     if (!t) {
-      throw Object.assign(new Error('Para usar WhatsApp, la prueba gratis o la licencia debe estar registrada en ALLNOVATECH. El CRM lo intenta solo cuando hay Internet; si en unos minutos sigue igual, abre Configuración → Licencia.'), { code: 'SIN_LICENCIA' });
+      throw Object.assign(new Error('Para usar WhatsApp, primero activa tu licencia en Configuración → Licencia (con tu cuenta AllNovaTech o con tu clave).'), { code: 'SIN_LICENCIA' });
     }
     return t;
   }
@@ -121,8 +127,9 @@ class PuenteWhatsApp {
       const numero = s.waNumero || Object.values(s.waNumeros || {})[0] || null;
       const meta = s.metaMensajeria || Object.values(s.metaMensajeriaPor || {})[0] || null;
       return {
-        // WhatsApp está conectado si hay número; el canal puede estar abierto solo por Messenger/Instagram.
-        conectado: !!s.waCanal && (!!numero || !meta),
+        // WhatsApp está conectado si hay número; el canal puede estar abierto solo por
+        // Messenger/Instagram o solo por los formularios públicos (waCanalFormularios).
+        conectado: !!s.waCanal && (!!numero || (!meta && !s.waCanalFormularios)),
         numero,
         meta,
         ...this.estadoConexion
@@ -283,6 +290,34 @@ class PuenteWhatsApp {
     return JSON.parse(Buffer.from(cuerpo, 'base64url').toString('utf8')).equipo;
   }
 
+  /**
+   * Canal del buzón aunque la empresa no use WhatsApp: los formularios y QR
+   * públicos llegan por el mismo buzón cifrado. Si ya hay canal (WhatsApp o
+   * Messenger conectados), se usa ese. Devuelve true si quedó listo.
+   */
+  async asegurarCanal() {
+    if (this._s().waCanal) return true;
+    const { waLlavePublica, waLlavePrivada } = this._llaves();
+    const j = await this._pedir('/v1/canal', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ licencia: this._licencia(), llave: waLlavePublica })
+    });
+    const { secreto } = JSON.parse(descifrar(waLlavePrivada, j.resultado));
+    if (!/^[a-f0-9]{64}$/.test(String(secreto || ''))) throw new Error('El puente devolvió una credencial no válida.');
+    // Marca: el canal se abrió para formularios, no significa «WhatsApp conectado».
+    this._guardar({ waCanal: secreto, waCanalFormularios: true });
+    this.iniciar();
+    return true;
+  }
+
+  /** Credencial del canal (para publicar formularios). */
+  autorizacion() {
+    const s = this._s();
+    if (!s.waCanal) return null;
+    return `Bearer ${this._equipo()}.${s.waCanal}`;
+  }
+
   // ── buzón ─────────────────────────────────────────────────────────────
   iniciar() {
     this.detenido = false;
@@ -303,7 +338,15 @@ class PuenteWhatsApp {
       this.estadoConexion = { ...this.estadoConexion, enLinea: true, error: null };
       ping = setInterval(() => { try { ws.send('{"tipo":"ping"}'); } catch (_) {} }, 25000);
     });
-    ws.on('message', (datos) => this._recibir(ws, datos).catch((e) => this.o.log(`[whatsapp] buzón: ${e.message}`)));
+    // Uno detrás de otro y en el orden en que llegan: el puente empuja cada
+    // mensaje nuevo al instante y, tras cada «ok», reenvía lo pendiente. En
+    // paralelo, un texto y el clic que le sigue se procesaban desordenados y un
+    // mismo mensaje se entregaba dos veces al CRM.
+    ws.on('message', (datos) => {
+      this._cola = (this._cola || Promise.resolve())
+        .then(() => this._recibir(ws, datos))
+        .catch((e) => this.o.log(`[whatsapp] buzón: ${e.message}`));
+    });
     ws.on('unexpected-response', (req, res) => {
       // 401: la credencial ya no vale (se conectó en otra PC o se desconectó).
       // 402: licencia vencida o sin WhatsApp. No insistir cada pocos segundos.
@@ -336,7 +379,10 @@ class PuenteWhatsApp {
     let m; try { m = JSON.parse(String(datos)); } catch (_) { return; }
     if (m.tipo !== 'mensajes' || !Array.isArray(m.mensajes)) return;
     const ok = [];
+    let fallo = false;
     for (const x of m.mensajes) {
+      // Ya entregado (el puente lo reenvió antes de recibir nuestro «ok»): solo se confirma.
+      if (this._yaEntregado(x.id)) { ok.push(x.id); continue; }
       let payload;
       try { payload = JSON.parse(descifrar(this._s().waLlavePrivada, x.carga)); } catch (e) {
         // Cifrado con otra llave (p. ej. de una conexión anterior): no se puede abrir nunca; se descarta.
@@ -345,16 +391,68 @@ class PuenteWhatsApp {
       }
       try {
         await this.o.entregar(payload);
+        this._marcarEntregado(x.id);
         ok.push(x.id);
         this.estadoConexion.recibidos++;
         this.estadoConexion.ultimo = new Date().toISOString();
       } catch (e) {
-        // El CRM no lo guardó (p. ej. aún arrancando): sin confirmar, el puente lo reenvía.
+        if (this._descartable(x.id, e)) { ok.push(x.id); continue; }
+        // El CRM no lo guardó (arrancando, base ocupada…): sin confirmar, el puente lo reenvía.
         this.o.log(`[whatsapp] no se pudo entregar ${x.id}: ${e.message}`);
+        fallo = true;
         break;
       }
     }
-    if (ok.length && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ tipo: 'ok', ids: ok, mas: ok.length === m.mensajes.length }));
+    if (ok.length && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ tipo: 'ok', ids: ok, mas: !fallo }));
+    // Tras un fallo el puente no vuelve a empujar lo pendiente hasta una conexión
+    // nueva: se reconecta en un rato para que lo reenvíe (sin esperar al reinicio).
+    if (fallo && !this.detenido) {
+      clearTimeout(this._reintentoEntrega);
+      this._reintentoEntrega = setTimeout(() => {
+        if (this.ws === ws) { try { ws.close(4001, 'reintentar'); } catch (_) {} }
+      }, ESPERA_REINTENTO_MS);
+      this._reintentoEntrega.unref?.();
+    }
+  }
+
+  _yaEntregado(id) { return !!this._entregados && this._entregados.has(String(id)); }
+
+  _marcarEntregado(id) {
+    if (!this._entregados) this._entregados = new Map();
+    this._entregados.set(String(id), Date.now());
+    this._intentos?.delete(String(id));
+    // Solo hace falta recordar los últimos: el puente borra lo confirmado.
+    if (this._entregados.size > MAX_RECORDADOS) {
+      const corte = this._entregados.size - MAX_RECORDADOS;
+      let i = 0;
+      for (const k of this._entregados.keys()) { if (i++ >= corte) break; this._entregados.delete(k); }
+    }
+  }
+
+  /**
+   * ¿Se descarta en vez de reintentar? Un envío que el CRM rechaza por inválido
+   * (4xx que no sea de sesión) nunca va a entrar, y uno que falla una y otra vez
+   * no debe trabar para siempre a los que vienen detrás.
+   */
+  _descartable(id, e) {
+    const st = Number(e && e.status);
+    if (st >= 400 && st < 500 && ![401, 403, 408, 409, 423, 429].includes(st)) {
+      this.o.log(`[whatsapp] mensaje ${id} rechazado por el CRM (${st}), se descarta: ${e.message}`);
+      return true;
+    }
+    // El CRM no contestó (detenido por una restauración, reiniciando, caído) o
+    // contestó «ocupado»: no es culpa del mensaje, así que no cuenta para
+    // descartarlo. Se reintenta hasta que vuelva (el puente lo guarda 7 días).
+    if (!Number.isFinite(st) || st === 0 || [502, 503, 504].includes(st)) return false;
+    if (!this._intentos) this._intentos = new Map();
+    const n = (this._intentos.get(String(id)) || 0) + 1;
+    this._intentos.set(String(id), n);
+    if (n >= MAX_INTENTOS_ENTREGA) {
+      this._intentos.delete(String(id));
+      this.o.log(`[whatsapp] mensaje ${id} falló ${n} veces, se descarta: ${e.message}`);
+      return true;
+    }
+    return false;
   }
 
   detener() {

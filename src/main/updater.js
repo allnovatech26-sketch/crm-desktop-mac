@@ -35,7 +35,10 @@ function iniciarActualizaciones({ licencias, ventana, log }) {
 
   autoUpdater.on('update-available', (info) => {
     // Con la licencia vencida o anulada no se actualiza (el CRM sigue igual, en solo lectura).
-    if (licencias.estado().modo !== 'completo') {
+    // Sin licencia todavía (o con la prueba de antes ya terminada) sí: así llega la
+    // pantalla de activación más reciente.
+    const lic = licencias.estado();
+    if (lic.modo !== 'completo' && !['sin_licencia', 'prueba_vencida'].includes(lic.motivo)) {
       log(`[update] ${info.version} disponible, pero la licencia no está vigente; no se descarga`);
       return;
     }

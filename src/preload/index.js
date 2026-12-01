@@ -18,25 +18,30 @@ contextBridge.exposeInMainWorld('allnovaInicio', {
   desvincular: () => ipcRenderer.invoke('inicio:desvincular')
 });
 
+// Avisos de mensajes nuevos: al tocar la notificación se trae la ventana al frente.
+contextBridge.exposeInMainWorld('allnovaVentana', {
+  enfocar: () => ipcRenderer.send('app:enfocar')
+});
+
 // Trabajo en red: en la PC principal se activa/desactiva; en una PC cliente
 // solo informa a qué PC principal está conectada.
 contextBridge.exposeInMainWorld('allnovaEquipo', {
   modo,
   estado: () => ipcRenderer.invoke('equipo:estado'),
-  activar: () => ipcRenderer.invoke('equipo:activar'),
-  desactivar: () => ipcRenderer.invoke('equipo:desactivar'),
+  activar: (sesion) => ipcRenderer.invoke('equipo:activar', { sesion: sesion || null }),
+  desactivar: (sesion) => ipcRenderer.invoke('equipo:desactivar', { sesion: sesion || null }),
   cambiarPrincipal: () => ipcRenderer.invoke('equipo:cambiarPrincipal')
 });
 
 // Acceso desde fuera de la oficina y desde el celular (solo en la PC principal).
 if (modo !== 'cliente') contextBridge.exposeInMainWorld('allnovaRemoto', {
   estado: () => ipcRenderer.invoke('remoto:estado'),
-  activar: () => ipcRenderer.invoke('remoto:activar'),
-  desactivar: () => ipcRenderer.invoke('remoto:desactivar'),
-  cambiarEnlace: () => ipcRenderer.invoke('remoto:cambiarEnlace'),
-  vincular: () => ipcRenderer.invoke('remoto:vincular'),
-  anularVinculo: () => ipcRenderer.invoke('remoto:anularVinculo'),
-  quitarDispositivo: (id) => ipcRenderer.invoke('remoto:quitarDispositivo', { id })
+  activar: (sesion) => ipcRenderer.invoke('remoto:activar', { sesion: sesion || null }),
+  desactivar: (sesion) => ipcRenderer.invoke('remoto:desactivar', { sesion: sesion || null }),
+  cambiarEnlace: (sesion) => ipcRenderer.invoke('remoto:cambiarEnlace', { sesion: sesion || null }),
+  vincular: (sesion) => ipcRenderer.invoke('remoto:vincular', { sesion: sesion || null }),
+  anularVinculo: (sesion) => ipcRenderer.invoke('remoto:anularVinculo', { sesion: sesion || null }),
+  quitarDispositivo: (id, sesion) => ipcRenderer.invoke('remoto:quitarDispositivo', { id, sesion: sesion || null })
 });
 
 // En una PC cliente los respaldos, la licencia y WhatsApp viven en la PC principal.
@@ -50,27 +55,26 @@ if (modo !== 'cliente') contextBridge.exposeInMainWorld('allnovaDesktop', {
     quitarCopia: () => ipcRenderer.invoke('respaldos:quitarCopia'),
     elegirArchivo: () => ipcRenderer.invoke('respaldos:elegirArchivo'),
     previsualizar: (archivo, codigo) => ipcRenderer.invoke('respaldos:previsualizar', { archivo, codigo }),
-    restaurar: (archivo, codigo) => ipcRenderer.invoke('respaldos:restaurar', { archivo, codigo })
+    restaurar: (archivo, codigo, sesion) => ipcRenderer.invoke('respaldos:restaurar', { archivo, codigo, sesion: sesion || null })
   },
   codigo: {
-    ver: () => ipcRenderer.invoke('codigo:ver'),
+    ver: (sesion) => ipcRenderer.invoke('codigo:ver', { sesion: sesion || null }),
     confirmarGuardado: () => ipcRenderer.invoke('codigo:confirmar')
   },
   licencia: {
     estado: () => ipcRenderer.invoke('licencia:estado'),
     activar: (clave) => ipcRenderer.invoke('licencia:activar', { clave }),
-    desactivar: () => ipcRenderer.invoke('licencia:desactivar'),
-    prueba: (cliente, contacto, ruc) => ipcRenderer.invoke('licencia:prueba', { cliente, contacto, ruc }),
-    planes: () => ipcRenderer.invoke('licencia:planes'),
-    comprar: (datos) => ipcRenderer.invoke('licencia:comprar', datos),
-    pagar: (datos) => ipcRenderer.invoke('licencia:pagar', datos),
-    cancelarPago: () => ipcRenderer.invoke('licencia:cancelarPago'),
+    desactivar: (sesion) => ipcRenderer.invoke('licencia:desactivar', { sesion: sesion || null }),
     revisar: () => ipcRenderer.invoke('licencia:revisar'),
+    // Al terminar el asistente: arranca el CRM con la licencia activada en él.
+    aplicar: (email) => ipcRenderer.invoke('licencia:aplicar', { email: email || null }),
     cuentaIniciar: () => ipcRenderer.invoke('licencia:cuentaIniciar'),
     cuentaEstado: (codigo) => ipcRenderer.invoke('licencia:cuentaEstado', { codigo }),
+    // «Entrar con mi cuenta AllNovaTech»: código + activar la licencia de la cuenta.
     cuentaPreviaIniciar: () => ipcRenderer.invoke('licencia:cuentaPreviaIniciar'),
-    cuentaPreviaEstado: (codigo) => ipcRenderer.invoke('licencia:cuentaPreviaEstado', { codigo }),
-    verCuenta: () => ipcRenderer.invoke('licencia:verCuenta'),
+    cuentaActivar: (codigo) => ipcRenderer.invoke('licencia:cuentaActivar', { codigo }),
+    // pagina: 'inicio' | 'licencias' | 'comprar' (comprar y renovar es en la cuenta web).
+    verCuenta: (pagina) => ipcRenderer.invoke('licencia:verCuenta', { pagina: pagina || 'inicio' }),
     soporte: (datos) => ipcRenderer.invoke('licencia:soporte', datos)
   },
   // `sesion`: token de la sesión del CRM. Con varias empresas en la PC, el
@@ -88,7 +92,7 @@ if (modo !== 'cliente') contextBridge.exposeInMainWorld('allnovaDesktop', {
     desconectar: (sesion) => ipcRenderer.invoke('whatsapp:desconectar', { sesion: sesion || null })
   },
   acceso: {
-    recuperar: (email, codigo, password) => ipcRenderer.invoke('acceso:recuperar', { email, codigo, password }),
+    recuperar: (email, codigo, password, idEmpresa) => ipcRenderer.invoke('acceso:recuperar', { email, codigo, password, id_empresa: idEmpresa ?? null }),
     // «Entrar con mi cuenta all-novatech.com»
     cuentaIniciar: () => ipcRenderer.invoke('acceso:cuentaIniciar'),
     cuentaEstado: (codigo) => ipcRenderer.invoke('acceso:cuentaEstado', { codigo })

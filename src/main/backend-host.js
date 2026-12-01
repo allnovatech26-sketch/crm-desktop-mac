@@ -80,6 +80,8 @@ class BackendHost {
       } : {}),
       FRONTEND_URL: origen,
       APP_URL: origen,
+      // Formularios y QR públicos: los sirve el puente (la PC no tiene dirección pública).
+      ALLNOVA_URL_FORMULARIOS: process.env.ALLNOVA_PUENTE_WHATSAPP || 'https://conecta.all-novatech.com',
       LOG_LEVEL: 'info'
     };
   }

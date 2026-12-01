@@ -12,6 +12,15 @@
  *   archivos (las anteriores quedan como *_prev) → 6. el backend arranca y
  *   `migrate deploy` actualiza si el respaldo es de una versión anterior.
  *
+ * Claves de los datos: el backend guarda cifrados con claves PROPIAS de cada
+ * PC (secrets.js) los tokens de WhatsApp/Meta, correo SMTP/IMAP, IA,
+ * Google/Zoom, Izipay y los secretos de la verificación en 2 pasos. Sin esas
+ * claves, una base restaurada en otra PC no puede leerlos. Por eso cada
+ * respaldo lleva (dentro de lo cifrado con el código, nunca en la cabecera)
+ * esas claves, y al restaurar esta PC adopta las del respaldo. La restauración
+ * reemplaza la base COMPLETA de la PC (todas sus empresas), así que adoptar las
+ * claves del respaldo es coherente: todo lo cifrado que queda es del respaldo.
+ *
  * Sin Electron: recibe un PgManager ya iniciado y las rutas.
  */
 const fs = require('fs');
@@ -21,7 +30,51 @@ const crypto = require('crypto');
 const { execFile } = require('child_process');
 const F = require('./backup-format');
 
-const ROTACION = { diarios: 7, semanales: 4, mensuales: 12 };
+// otros: de cada motivo que no es «diario» (manual, antes-de-…) se conservan los N más recientes.
+const ROTACION = { diarios: 7, semanales: 4, mensuales: 12, otros: 10 };
+const MOTIVOS_SUELTOS = ['manual', 'antes-de-actualizar', 'antes-de-restaurar'];
+
+/**
+ * Claves de secrets.js de las que dependen datos guardados en la base:
+ * connectorKey/encryptionKey (tokens y secretos cifrados), jwtSecret (enlaces
+ * ya enviados por correo: darse de baja, encuestas CSAT, seguimiento) y el par
+ * VAPID (las suscripciones a notificaciones del celular guardadas en la base).
+ * Lo propio de la PC (contraseñas de PostgreSQL, código de recuperación,
+ * desktopToken, certificado de la red) NO viaja en el respaldo.
+ */
+const CLAVES_DATOS = ['connectorKey', 'encryptionKey', 'jwtSecret', 'vapidPublica', 'vapidPrivada'];
+const REGISTRO_CLAVES = 'claves.json';
+const AVISO_SIN_CLAVES = 'Este respaldo es de una versión anterior del CRM y no trae las claves de cifrado de la PC donde se hizo. '
+  + 'Si viene de otra PC, las conexiones guardadas (WhatsApp, Meta, correo, IA, Google/Zoom, pasarela de pago) '
+  + 'hay que volver a conectarlas y quien use la verificación en 2 pasos debe volver a activarla.';
+
+/** Solo las claves de los datos, con el formato esperado (o null). */
+function clavesDeDatos(o) {
+  if (!o || !/^[0-9a-f]{64}$/i.test(o.connectorKey || '') || !/^[0-9a-f]{64}$/i.test(o.encryptionKey || '')) return null;
+  const c = {};
+  for (const k of CLAVES_DATOS) if (typeof o[k] === 'string' && o[k]) c[k] = o[k];
+  if (!c.vapidPublica || !c.vapidPrivada) { delete c.vapidPublica; delete c.vapidPrivada; } // el par va junto
+  return c;
+}
+
+/** Lee el registro claves.json de un respaldo (null si no lo trae o no es válido). */
+function leerRegistroClaves(buf) {
+  if (!buf) return null;
+  try { return clavesDeDatos(JSON.parse(buf.toString('utf8'))); } catch (_) { return null; }
+}
+
+/**
+ * Qué hacer con las claves al restaurar (puro).
+ * - El respaldo trae claves distintas a las de esta PC → adoptarlas.
+ * - Iguales → nada.
+ * - Respaldo anterior sin claves → como siempre; si no es de esta PC (otra sal,
+ *   es decir otro código de recuperación), avisar que hay que reconectar.
+ */
+function decidirClaves({ delRespaldo, actuales, mismaPc }) {
+  if (!delRespaldo) return { accion: 'sin_claves', aviso: mismaPc ? null : AVISO_SIN_CLAVES };
+  const distintas = Object.keys(delRespaldo).filter((k) => delRespaldo[k] !== (actuales || {})[k]);
+  return distintas.length ? { accion: 'adoptar', claves: delRespaldo, distintas, aviso: null } : { accion: 'iguales', aviso: null };
+}
 
 function exec(bin, args, env) {
   return new Promise((resolve, reject) => {
@@ -44,6 +97,8 @@ class BackupManager {
    * @param {string} o.carpeta   carpeta principal de respaldos
    * @param {string} o.migraciones carpeta prisma/migrations de la app instalada
    * @param {{clave:Buffer, sal:Buffer}} o.cripto  clave de respaldo (derivada del código)
+   * @param {{leer:()=>object, adoptar:(claves:object)=>void}} [o.claves]  claves de los datos de
+   *   esta PC (secrets.js): leer las actuales y guardar las de un respaldo restaurado
    * @param {string} o.appVersion
    * @param {(m:string)=>void} [o.log]
    */
@@ -73,8 +128,11 @@ class BackupManager {
     return JSON.parse(out.trim());
   }
 
-  /** Crea y verifica un respaldo. motivo: diario | manual | antes-de-actualizar | antes-de-restaurar */
-  async crear({ motivo = 'manual', carpeta = this.carpeta, copiaA = null } = {}) {
+  /**
+   * Crea y verifica un respaldo. motivo: diario | manual | antes-de-actualizar | antes-de-restaurar.
+   * `conservar`: rutas que la rotación no debe borrar (el respaldo que se está restaurando).
+   */
+  async crear({ motivo = 'manual', carpeta = this.carpeta, copiaA = null, conservar = [] } = {}) {
     fs.mkdirSync(carpeta, { recursive: true });
     const trabajo = fs.mkdtempSync(path.join(os.tmpdir(), 'alnv-bk-'));
     try {
@@ -83,31 +141,50 @@ class BackupManager {
       await exec(this.bin('pg_restore'), ['--list', dump]); // el dump es legible por pg_restore
 
       const resumen = await this.resumenBase();
-      const entradas = [{ nombre: 'db.dump', abs: dump },
-        ...F.listarArchivos(this.archivos).map(({ abs, rel }) => ({ nombre: `archivos/${rel}`, abs }))];
+      const archivosApp = F.listarArchivos(this.archivos).map(({ abs, rel }) => ({ nombre: `archivos/${rel}`, abs }));
+      const entradas = [{ nombre: 'db.dump', abs: dump }, ...archivosApp];
+      // Las claves de esta PC van en memoria (nunca a un archivo en claro) y
+      // dentro de lo cifrado; la cabecera solo dice que las trae.
+      const claves = this.claves ? clavesDeDatos(this.claves.leer()) : null;
+      if (claves) entradas.push({ nombre: REGISTRO_CLAVES, datos: Buffer.from(JSON.stringify({ version: 1, ...claves }), 'utf8') });
       const destino = path.join(carpeta, `ALLNOVATECH-respaldo-${sello()}-${motivo}.allnova`);
       await F.escribir({
         destino,
         clave: this.cripto.clave,
         sal: this.cripto.sal,
-        cabecera: { app_version: this.appVersion, creado_en: new Date().toISOString(), motivo, ...resumen, archivos: entradas.length - 1 },
+        cabecera: { app_version: this.appVersion, creado_en: new Date().toISOString(), motivo, ...resumen, archivos: archivosApp.length, ...(claves ? { claves_datos: 1 } : {}) },
         entradas
       });
       await F.verificar({ archivo: destino, clave: this.cripto.clave });
       this.log(`[respaldo] ${path.basename(destino)} verificado (${(fs.statSync(destino).size / 1048576).toFixed(1)} MB)`);
 
-      if (copiaA) {
-        try {
-          fs.mkdirSync(copiaA, { recursive: true });
-          fs.copyFileSync(destino, path.join(copiaA, path.basename(destino)));
-        } catch (e) {
-          this.log(`[respaldo] no se pudo copiar a ${copiaA}: ${e.message}`);
-        }
-      }
-      if (motivo === 'diario') this.rotar(carpeta);
-      return { archivo: destino, cabecera: F.leerCabecera(destino).cabecera };
+      const copia = copiaA ? this.copiarExtra(destino, copiaA) : null;
+      this.rotar(carpeta, { conservar });
+      return { archivo: destino, cabecera: F.leerCabecera(destino).cabecera, copia };
     } finally {
       fs.rmSync(trabajo, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    }
+  }
+
+  /**
+   * Copia adicional (USB, Drive…) con la misma rotación que la carpeta
+   * principal. No hace fallar el respaldo: devuelve { ok, carpeta, error } para
+   * que la pantalla de respaldos muestre el problema.
+   */
+  copiarExtra(origen, copiaA) {
+    const final = path.join(copiaA, path.basename(origen));
+    const parcial = `${final}.parcial`; // si se desconecta la USB a mitad, no queda un .allnova roto
+    try {
+      fs.mkdirSync(copiaA, { recursive: true });
+      fs.copyFileSync(origen, parcial);
+      if (fs.statSync(parcial).size !== fs.statSync(origen).size) throw new Error('la copia quedó incompleta');
+      fs.renameSync(parcial, final);
+      this.rotar(copiaA);
+      return { ok: true, carpeta: copiaA, error: null };
+    } catch (e) {
+      try { fs.rmSync(parcial, { force: true }); } catch (_) {}
+      this.log(`[respaldo] no se pudo copiar a ${copiaA}: ${e.message}`);
+      return { ok: false, carpeta: copiaA, error: e.message };
     }
   }
 
@@ -118,7 +195,8 @@ class BackupManager {
       .map((f) => {
         const archivo = path.join(carpeta, f);
         try {
-          return { archivo, nombre: f, bytes: fs.statSync(archivo).size, ...F.leerCabecera(archivo).cabecera };
+          const { cabecera, sal } = F.leerCabecera(archivo);
+          return { archivo, nombre: f, bytes: fs.statSync(archivo).size, ...cabecera, sal: sal.toString('hex') };
         } catch (e) {
           return { archivo, nombre: f, error: e.message };
         }
@@ -126,9 +204,21 @@ class BackupManager {
       .sort((a, b) => String(b.creado_en || '').localeCompare(String(a.creado_en || '')));
   }
 
-  /** Rotación de los "diario": 7 últimos días + 1 por semana (4) + 1 por mes (12). */
-  rotar(carpeta = this.carpeta) {
-    const diarios = this.listar(carpeta).filter((r) => r.motivo === 'diario' && r.creado_en);
+  /**
+   * Rotación: "diario" = 7 últimos días + 1 por semana (4) + 1 por mes (12);
+   * manual y antes-de-… = los ROTACION.otros más recientes de cada motivo.
+   * Solo toca los respaldos de ESTA PC (misma sal = mismo código de
+   * recuperación): una carpeta compartida (Drive) puede tener los de otra PC.
+   */
+  rotar(carpeta = this.carpeta, { conservar: noBorrar = [] } = {}) {
+    const salPropia = this.cripto.sal.toString('hex');
+    const intocables = new Set(noBorrar.map((a) => path.resolve(a)));
+    const propios = this.listar(carpeta).filter((r) => r.creado_en && r.sal === salPropia && !intocables.has(path.resolve(r.archivo)));
+    const borrar = (r) => {
+      try { fs.rmSync(r.archivo, { force: true }); this.log(`[respaldo] rotado ${r.nombre}`); } catch (e) { this.log(`[respaldo] no se pudo rotar ${r.nombre}: ${e.message}`); }
+    };
+    for (const motivo of MOTIVOS_SUELTOS) propios.filter((r) => r.motivo === motivo).slice(ROTACION.otros).forEach(borrar);
+    const diarios = propios.filter((r) => r.motivo === 'diario');
     const conservar = new Set();
     const dias = new Set(); const semanas = new Set(); const meses = new Set();
     for (const r of diarios) {
@@ -140,7 +230,7 @@ class BackupManager {
       else if (semanas.size < ROTACION.semanales && !semanas.has(semana)) { semanas.add(semana); conservar.add(r.archivo); }
       else if (meses.size < ROTACION.mensuales && !meses.has(mes)) { meses.add(mes); conservar.add(r.archivo); }
     }
-    for (const r of diarios) if (!conservar.has(r.archivo)) { fs.rmSync(r.archivo, { force: true }); this.log(`[respaldo] rotado ${r.nombre}`); }
+    for (const r of diarios) if (!conservar.has(r.archivo)) borrar(r);
   }
 
   /** Vista previa antes de restaurar: verifica el código y la compatibilidad. */
@@ -150,25 +240,32 @@ class BackupManager {
     await F.verificar({ archivo, clave });
     const locales = new Set(this.migracionesLocales());
     const faltan = (cabecera.migraciones || []).filter((m) => !locales.has(m));
-    return { cabecera, compatible: faltan.length === 0, faltan, clave };
+    return { cabecera, compatible: faltan.length === 0, faltan, clave, sal };
   }
 
   /**
    * Restaura. El backend DEBE estar detenido (lo hace quien llama).
-   * Devuelve el respaldo de seguridad creado antes de restaurar.
+   * Devuelve el respaldo de seguridad creado antes de restaurar y `claves`
+   * ({ accion, aviso }): si se adoptaron las claves del respaldo o hay que
+   * reconectar. Quien llama arranca el backend DESPUÉS, ya con las claves nuevas.
    */
   async restaurar({ archivo, codigo }) {
     const vista = await this.previsualizar({ archivo, codigo });
     if (!vista.compatible) {
       throw Object.assign(new Error('Este respaldo es de una versión más nueva del CRM. Actualiza la aplicación antes de restaurarlo.'), { code: 'RESPALDO_MAS_NUEVO' });
     }
-    const seguridad = await this.crear({ motivo: 'antes-de-restaurar' });
+    // El respaldo de seguridad se hace ANTES de adoptar claves, así que lleva
+    // las claves actuales de esta PC: si se deshace la restauración con él, la
+    // PC recupera también sus claves y lo de antes se vuelve a leer.
+    // La rotación de ese respaldo no puede borrar el archivo que se va a restaurar.
+    const seguridad = await this.crear({ motivo: 'antes-de-restaurar', conservar: [archivo] });
 
     // Junto a la carpeta de datos (mismo disco): rename de archivos sin EXDEV.
     const trabajo = fs.mkdtempSync(path.join(path.dirname(this.archivos), '.restaurando-'));
     const tmpDb = `crm_restaurando_${crypto.randomBytes(3).toString('hex')}`;
     try {
-      await F.extraer({ archivo, clave: vista.clave, carpetaDestino: trabajo });
+      const { memoria } = await F.extraer({ archivo, clave: vista.clave, carpetaDestino: trabajo, enMemoria: [REGISTRO_CLAVES] });
+      const delRespaldo = leerRegistroClaves(memoria[REGISTRO_CLAVES]);
       const su = this.envSu();
       await exec(this.bin('psql'), ['-d', 'postgres', '-v', 'ON_ERROR_STOP=1', '-c', `CREATE DATABASE ${tmpDb} OWNER ${this.db.usuario} ENCODING 'UTF8'`], su);
       await exec(this.bin('pg_restore'), ['-d', tmpDb, '--no-owner', '--role', this.db.usuario, '--exit-on-error', path.join(trabajo, 'db.dump')], su);
@@ -187,14 +284,35 @@ class BackupManager {
       if (fs.existsSync(extraidos)) fs.renameSync(extraidos, this.archivos);
       else fs.mkdirSync(this.archivos, { recursive: true });
 
+      // Recién con la base y los archivos ya cambiados: si algo falló antes, la
+      // PC sigue con sus datos y sus claves.
+      const claves = this.aplicarClaves({ delRespaldo, mismaPc: vista.sal.equals(this.cripto.sal) });
       this.log(`[restaurar] ${path.basename(archivo)} → ${restaurado.empresa} (anterior conservado como ${prevDb})`);
-      return { restaurado, seguridad: seguridad.archivo, anterior: { db: prevDb, archivos: prevArchivos } };
+      return { restaurado, seguridad: seguridad.archivo, anterior: { db: prevDb, archivos: prevArchivos }, claves };
     } catch (e) {
       await exec(this.bin('psql'), ['-d', 'postgres', '-c', `DROP DATABASE IF EXISTS ${tmpDb}`], this.envSu()).catch(() => {});
       throw e;
     } finally {
       fs.rmSync(trabajo, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
     }
+  }
+
+  /** Adopta (si hace falta) las claves del respaldo. Nunca devuelve las claves. */
+  aplicarClaves({ delRespaldo, mismaPc }) {
+    if (!this.claves) return { accion: 'sin_gestion', aviso: null };
+    const d = decidirClaves({ delRespaldo, actuales: clavesDeDatos(this.claves.leer()) || {}, mismaPc });
+    if (d.accion === 'adoptar') {
+      try {
+        this.claves.adoptar(d.claves);
+        this.log(`[restaurar] esta PC adoptó las claves de cifrado del respaldo (${d.distintas.join(', ')}): las conexiones guardadas se vuelven a leer`);
+      } catch (e) {
+        this.log(`[restaurar] AVISO: no se pudieron guardar las claves del respaldo: ${e.message}`);
+        return { accion: 'error', aviso: `No se pudieron guardar las claves de cifrado del respaldo (${e.message}). Las conexiones guardadas (WhatsApp, Meta, correo, IA, pasarela de pago) hay que volver a conectarlas.` };
+      }
+    } else if (d.aviso) {
+      this.log(`[restaurar] AVISO: ${d.aviso}`);
+    }
+    return { accion: d.accion, aviso: d.aviso };
   }
 
   /**
@@ -211,7 +329,7 @@ class BackupManager {
     const tmpDb = `crm_prueba_${crypto.randomBytes(3).toString('hex')}`;
     const su = this.envSu();
     try {
-      await F.extraer({ archivo: ultimo.archivo, clave: vista.clave, carpetaDestino: trabajo });
+      await F.extraer({ archivo: ultimo.archivo, clave: vista.clave, carpetaDestino: trabajo, enMemoria: [REGISTRO_CLAVES] });
       await exec(this.bin('psql'), ['-d', 'postgres', '-v', 'ON_ERROR_STOP=1', '-c', `CREATE DATABASE ${tmpDb} OWNER ${this.db.usuario} ENCODING 'UTF8'`], su);
       await exec(this.bin('pg_restore'), ['-d', tmpDb, '--no-owner', '--role', this.db.usuario, '--exit-on-error', path.join(trabajo, 'db.dump')], su);
       const r = await this.resumenBase(tmpDb);
@@ -270,4 +388,4 @@ class BackupManager {
   }
 }
 
-module.exports = { BackupManager, ROTACION };
+module.exports = { BackupManager, ROTACION, CLAVES_DATOS, clavesDeDatos, decidirClaves, leerRegistroClaves };
